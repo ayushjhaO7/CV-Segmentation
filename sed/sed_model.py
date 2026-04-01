@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+
 from detectron2.config import configurable
 from detectron2.data import MetadataCatalog
 from detectron2.modeling import META_ARCH_REGISTRY, build_backbone, build_sem_seg_head
@@ -14,6 +15,43 @@ from detectron2.structures import ImageList
 from detectron2.utils.memory import _ignore_torch_cuda_oom
 
 from einops import rearrange
+import copy
+
+def dice_loss(
+        inputs: torch.Tensor,
+        targets: torch.Tensor,
+        num_boxes: float,
+    ):
+    """
+    Compute the DICE loss, similar to generalized IOU for masks
+    """
+    inputs = inputs.sigmoid()
+    inputs = inputs.flatten(1)
+    targets = targets.flatten(1)
+    numerator = 2 * (inputs * targets).sum(1)
+    denominator = inputs.sum(-1) + targets.sum(-1)
+    loss = 1 - (numerator + 1) / (denominator + 1)
+    return loss.sum() / num_boxes
+
+def sigmoid_focal_loss(
+    inputs: torch.Tensor,
+    targets: torch.Tensor,
+    num_boxes: float,
+    alpha: float = 0.25,
+    gamma: float = 2.0
+):
+    """
+    Loss used in RetinaNet for dense detection: https://arxiv.org/abs/1708.02002.
+    """
+    prob = inputs.sigmoid()
+    ce_loss = F.binary_cross_entropy_with_logits(inputs, targets, reduction="none")
+    p_t = prob * targets + (1 - prob) * (1 - targets)
+    loss = ce_loss * ((1 - p_t) ** gamma)
+    if alpha >= 0:
+        alpha_t = alpha * targets + (1 - alpha) * (1 - targets)
+        loss = alpha_t * loss
+    return loss.sum() / num_boxes
+
 
 @META_ARCH_REGISTRY.register()
 class SED(nn.Module):
@@ -36,6 +74,10 @@ class SED(nn.Module):
         clip_pretrained: str,
         in_features,
         fast_inference: bool,
+        dice_weight: float = 2.0,
+        focal_weight: float = 2.0,
+        focal_alpha: float = 0.25,
+        focal_gamma: float = 2.0,
     ):
         """
         Args:
@@ -97,6 +139,10 @@ class SED(nn.Module):
         self.in_features = in_features
         self.fast_inference = fast_inference
         self.clip_finetune = clip_finetune
+        self.dice_weight = dice_weight
+        self.focal_weight = focal_weight
+        self.focal_alpha = focal_alpha
+        self.focal_gamma = focal_gamma
 
     @classmethod
     def from_config(cls, cfg):
@@ -119,6 +165,10 @@ class SED(nn.Module):
             "clip_pretrained": cfg.MODEL.SEM_SEG_HEAD.CLIP_PRETRAINED,
             "in_features": cfg.MODEL.SEM_SEG_HEAD.IN_FEATURES,
             "fast_inference": cfg.TEST.FAST_INFERENCE,
+            "dice_weight": cfg.MODEL.LOSS.DICE_WEIGHT,
+            "focal_weight": cfg.MODEL.LOSS.FOCAL_WEIGHT,
+            "focal_alpha": cfg.MODEL.LOSS.FOCAL_ALPHA,
+            "focal_gamma": cfg.MODEL.LOSS.FOCAL_GAMMA,
         }
 
     @property
@@ -126,6 +176,13 @@ class SED(nn.Module):
         return self.pixel_mean.device
 
     def forward(self, batched_inputs):
+        if self.training:
+            return self._forward_impl(batched_inputs)
+        else:
+            with torch.amp.autocast('cuda'):
+                return self._forward_impl(batched_inputs)
+
+    def _forward_impl(self, batched_inputs):
         """
         Args:
             batched_inputs: a list, batched outputs of :class:`DatasetMapper`.
@@ -169,30 +226,40 @@ class SED(nn.Module):
         images_resized = F.interpolate(images.tensor, size=(384, 384), mode='bilinear', align_corners=False,)
         # features = self.backbone(images_resized)
         clip_vis_dense = clip_features["clip_vis_dense"]
-        fusion_features = {k: v.clone().detach() for k,v in clip_features.items() if k in self.in_features}
+        fusion_features = {k: v.detach() for k,v in clip_features.items() if k in self.in_features}
         outputs = self.sem_seg_head(clip_vis_dense, fusion_features)
         if self.training:
-            print_flag = False
-            for name, param in self.named_parameters():
-                if param.grad == None and param.requires_grad:
-                    print(name)
-                    print_flag = True
-            if print_flag:
-                print("--------------------------------------------------------------------\n")
             targets = torch.stack([x["sem_seg"].to(self.device) for x in batched_inputs], dim=0)
             num_classes = outputs[0].shape[1]
             mask = targets != self.sem_seg_head.ignore_value
+            # Clamp ignore-value pixels to valid range for scatter_
+            safe_targets = targets.clone()
+            safe_targets[~mask] = 0
+            
+            # Normalizer: valid pixels in the batch
+            valid_pixels = mask.sum().float()
+            valid_pixels = torch.clamp(valid_pixels, min=1.0)
+            
             losses = {}
             for i, output_ in enumerate(outputs):
                 if self.clip_finetune == "fast_infer" and i==0:
                     continue
                 output_ = F.interpolate(output_, size=(targets.shape[-2], targets.shape[-1]), mode="bilinear", align_corners=False)
-                output_ = output_.permute(0,2,3,1)
-                _targets = torch.zeros(output_.shape, device=self.device)
-                _onehot = F.one_hot(targets[mask], num_classes=num_classes).float()
-                _targets[mask] = _onehot
-                loss = F.binary_cross_entropy_with_logits(output_, _targets)
-                losses.update({f"loss_sem_seg_{i}" : loss})
+                # Build one-hot via scatter_
+                _targets = torch.zeros(output_.shape[0], num_classes, output_.shape[2], output_.shape[3], device=self.device)
+                _targets.scatter_(1, safe_targets.unsqueeze(1), 1.0)
+                # Zero out ignored pixels properly
+                _targets = _targets * mask.unsqueeze(1).float()
+                
+                loss_focal = sigmoid_focal_loss(output_, _targets, valid_pixels, alpha=self.focal_alpha, gamma=self.focal_gamma)
+                loss_dice = dice_loss(output_, _targets, valid_pixels)
+                
+                loss = (loss_focal * self.focal_weight) + (loss_dice * self.dice_weight)
+                losses.update({
+                    f"loss_sem_seg_{i}" : loss,
+                    f"loss_focal_{i}" : loss_focal * self.focal_weight,
+                    f"loss_dice_{i}" : loss_dice * self.dice_weight
+                })
             return losses
         else:
             if self.fast_inference:
@@ -208,46 +275,47 @@ class SED(nn.Module):
             return processed_results
 
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def inference_sliding_window(self, batched_inputs, kernel=384, overlap=0.333, out_res=[640, 640]):
-        images = [x["image"].to(self.device, dtype=torch.float32) for x in batched_inputs]
-        stride = int(kernel * (1 - overlap))
-        unfold = nn.Unfold(kernel_size=kernel, stride=stride)
-        fold = nn.Fold(out_res, kernel_size=kernel, stride=stride)
+        with torch.amp.autocast('cuda'):
+            images = [x["image"].to(self.device, dtype=torch.float32) for x in batched_inputs]
+            stride = int(kernel * (1 - overlap))
+            unfold = nn.Unfold(kernel_size=kernel, stride=stride)
+            fold = nn.Fold(out_res, kernel_size=kernel, stride=stride)
 
-        image = F.interpolate(images[0].unsqueeze(0), size=out_res, mode='bilinear', align_corners=False).squeeze()
-        image = rearrange(unfold(image), "(C H W) L-> L C H W", C=3, H=kernel)
-        global_image = F.interpolate(images[0].unsqueeze(0), size=(kernel, kernel), mode='bilinear', align_corners=False)
-        image = torch.cat((image, global_image), dim=0)
+            image = F.interpolate(images[0].unsqueeze(0), size=out_res, mode='bilinear', align_corners=False).squeeze()
+            image = rearrange(unfold(image), "(C H W) L-> L C H W", C=3, H=kernel)
+            global_image = F.interpolate(images[0].unsqueeze(0), size=(kernel, kernel), mode='bilinear', align_corners=False)
+            image = torch.cat((image, global_image), dim=0)
 
-        images = (image - self.pixel_mean) / self.pixel_std
-        clip_images = (image - self.clip_pixel_mean) / self.clip_pixel_std
-        clip_images = F.interpolate(clip_images, size=self.clip_resolution, mode='bilinear', align_corners=False, )
-        
-        if self.sequential:
-            outputs = []
-            for clip_feat, image in zip(clip_images, images):
-                feature = self.backbone(image.unsqueeze(0))
-                clip_feat = self.sem_seg_head.predictor.clip_model.encode_image(clip_feat.unsqueeze(0), dense=True)
-                output = self.sem_seg_head(clip_feat, feature)
-                outputs.append(output[0])
-            outputs = torch.stack(outputs, dim=0)
-        else:
-            # features = self.backbone(images)
-            features = {}
-            clip_features = self.sem_seg_head.predictor.clip_model.encode_image(clip_images, dense=True)
-            outputs = self.sem_seg_head(clip_features["clip_vis_dense"], features)
+            images = (image - self.pixel_mean) / self.pixel_std
+            clip_images = (image - self.clip_pixel_mean) / self.clip_pixel_std
+            clip_images = F.interpolate(clip_images, size=self.clip_resolution, mode='bilinear', align_corners=False, )
+            
+            if self.sequential:
+                outputs = []
+                for clip_feat, image in zip(clip_images, images):
+                    feature = self.backbone(image.unsqueeze(0))
+                    clip_feat = self.sem_seg_head.predictor.clip_model.encode_image(clip_feat.unsqueeze(0), dense=True)
+                    output = self.sem_seg_head(clip_feat, feature)
+                    outputs.append(output[0])
+                outputs = torch.stack(outputs, dim=0)
+            else:
+                # features = self.backbone(images)
+                features = {}
+                clip_features = self.sem_seg_head.predictor.clip_model.encode_image(clip_images, dense=True)
+                outputs = self.sem_seg_head(clip_features["clip_vis_dense"], features)
 
-        outputs = F.interpolate(outputs, size=kernel, mode="bilinear", align_corners=False)
-        outputs = outputs.sigmoid()
-        
-        global_output = outputs[-1:]
-        global_output = F.interpolate(global_output, size=out_res, mode='bilinear', align_corners=False,)
-        outputs = outputs[:-1]
-        outputs = fold(outputs.flatten(1).T) / fold(unfold(torch.ones([1] + out_res, device=self.device)))
-        outputs = (outputs + global_output) / 2.
+            outputs = F.interpolate(outputs, size=kernel, mode="bilinear", align_corners=False)
+            outputs = outputs.sigmoid()
+            
+            global_output = outputs[-1:]
+            global_output = F.interpolate(global_output, size=out_res, mode='bilinear', align_corners=False,)
+            outputs = outputs[:-1]
+            outputs = fold(outputs.flatten(1).T) / fold(unfold(torch.ones([1] + out_res, device=self.device)))
+            outputs = (outputs + global_output) / 2.
 
-        height = batched_inputs[0].get("height", out_res[0])
-        width = batched_inputs[0].get("width", out_res[1])
-        output = sem_seg_postprocess(outputs[0], out_res, height, width)
-        return [{'sem_seg': output}]
+            height = batched_inputs[0].get("height", out_res[0])
+            width = batched_inputs[0].get("width", out_res[1])
+            output = sem_seg_postprocess(outputs[0], out_res, height, width)
+            return [{'sem_seg': output}]

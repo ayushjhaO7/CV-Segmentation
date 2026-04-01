@@ -59,10 +59,11 @@ def add_sed_config(cfg):
     cfg.MODEL.SEM_SEG_HEAD.TRAIN_CLASS_INDEXES = "datasets/coco/coco_stuff/split/seen_indexes.json"
     cfg.MODEL.SEM_SEG_HEAD.TEST_CLASS_INDEXES = "datasets/coco/coco_stuff/split/unseen_indexes.json"
 
-    cfg.MODEL.SEM_SEG_HEAD.CLIP_PRETRAINED = "ViT-B/16"
+    # Use ConvNeXt-Base as the primary CLIP backbone
+    cfg.MODEL.SEM_SEG_HEAD.CLIP_PRETRAINED = "Convnext-B"
 
-    cfg.MODEL.PROMPT_ENSEMBLE = False
-    cfg.MODEL.PROMPT_ENSEMBLE_TYPE = "single"
+    cfg.MODEL.PROMPT_ENSEMBLE = True
+    cfg.MODEL.PROMPT_ENSEMBLE_TYPE = "imagenet"
 
     cfg.MODEL.CLIP_PIXEL_MEAN = [122.7709383, 116.7460125, 104.09373615]
     cfg.MODEL.CLIP_PIXEL_STD = [68.5005327, 66.6321579, 70.3231630]
@@ -77,13 +78,14 @@ def add_sed_config(cfg):
     cfg.MODEL.SEM_SEG_HEAD.DECODER_GUIDANCE_DIMS = [256, 128]
     cfg.MODEL.SEM_SEG_HEAD.DECODER_GUIDANCE_PROJ_DIMS = [32, 16]
 
-    cfg.MODEL.SEM_SEG_HEAD.NUM_LAYERS = 4
+    # Exponential structural speedup (half the blocks, half the feature capacity)
+    cfg.MODEL.SEM_SEG_HEAD.NUM_LAYERS = 2
     cfg.MODEL.SEM_SEG_HEAD.NUM_HEADS = 4
-    cfg.MODEL.SEM_SEG_HEAD.HIDDEN_DIMS = 128
+    cfg.MODEL.SEM_SEG_HEAD.HIDDEN_DIMS = 64
     cfg.MODEL.SEM_SEG_HEAD.POOLING_SIZES = [6, 6]
     cfg.MODEL.SEM_SEG_HEAD.FEATURE_RESOLUTION = [24, 24]
     cfg.MODEL.SEM_SEG_HEAD.WINDOW_SIZES = 12
-    cfg.MODEL.SEM_SEG_HEAD.ATTENTION_TYPE = "linear"
+    cfg.MODEL.SEM_SEG_HEAD.ATTENTION_TYPE = "full"
     cfg.MODEL.SEM_SEG_HEAD.CNEXT_TYPE = "V1"
     cfg.MODEL.SEM_SEG_HEAD.KERNEL_SIZE = [7, 7, 7]
 
@@ -94,10 +96,30 @@ def add_sed_config(cfg):
     cfg.MODEL.SEM_SEG_HEAD.CLIP_FINETUNE = "attention"
     cfg.TEST.SLIDING_WINDOW = False
     cfg.TEST.FAST_INFERENCE = False
-    cfg.TEST.TOPK = 1
+    cfg.TEST.TOPK = 5
+    cfg.TEST.TORCH_COMPILE = False
+
+    # test-time augmentation
+    cfg.TEST.AUG = CN()
+    cfg.TEST.AUG.ENABLED = True
+
+    # optimization flags
+    cfg.MODEL.GRADIENT_CHECKPOINTING = False
+
+    # loss configuration
+    cfg.MODEL.LOSS = CN()
+    cfg.MODEL.LOSS.DICE_WEIGHT = 2.0
+    cfg.MODEL.LOSS.FOCAL_WEIGHT = 2.0
+    cfg.MODEL.LOSS.FOCAL_ALPHA = 0.25
+    cfg.MODEL.LOSS.FOCAL_GAMMA = 2.0
+
+    # prompt configuration
+    cfg.MODEL.PROMPT = CN()
+    cfg.MODEL.PROMPT.LEARNABLE = False
+    cfg.MODEL.PROMPT.CONTEXT_LENGTH = 16
 
     # convnext backbone
     cfg.MODEL.ENC = CN()
-    cfg.MODEL.ENC.CLIP_MODEL_NAME = "convnext_large_d_320"
-    cfg.MODEL.ENC.CLIP_PRETRAINED_WEIGHTS = "laion2b_s29b_b131k_ft_soup"
+    cfg.MODEL.ENC.CLIP_MODEL_NAME = "convnext_base_w_320"
+    cfg.MODEL.ENC.CLIP_PRETRAINED_WEIGHTS = "laion_aesthetic_s13b_b82k"
     cfg.MODEL.ENC.EMBED_DIM = 768

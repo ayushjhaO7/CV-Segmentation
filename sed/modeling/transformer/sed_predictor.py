@@ -16,6 +16,7 @@ from sed.third_party import imagenet_templates
 
 import numpy as np
 import open_clip
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 class SEDPredictor(nn.Module):
     @configurable
     def __init__(
@@ -45,6 +46,8 @@ class SEDPredictor(nn.Module):
         kernel_size: list,
         fast_inference: bool,
         topK: int,
+        gradient_checkpointing: bool = False,
+        learnable_prompts: bool = False,
     ):
         """
         Args:
@@ -105,11 +108,24 @@ class SEDPredictor(nn.Module):
         else:
             raise NotImplementedError
 
-        self.text_features = self.class_embeddings(self.class_texts, prompt_templates, clip_model).permute(1, 0, 2).float()
-        self.text_features_test = self.class_embeddings(self.test_class_texts, prompt_templates, clip_model).permute(1, 0, 2).float()
+        self.register_buffer("text_features", self.class_embeddings(self.class_texts, prompt_templates, clip_model).permute(1, 0, 2).float(), persistent=False)
+        self.register_buffer("text_features_test", self.class_embeddings(self.test_class_texts, prompt_templates, clip_model).permute(1, 0, 2).float(), persistent=False)
         
+        self.learnable_prompts = learnable_prompts
+        if self.learnable_prompts:
+            text_dim = self.text_features.shape[-1]
+            # Robust text adaptation (bottleneck adapter initialized to identity)
+            self.text_adapter = nn.Sequential(
+                nn.Linear(text_dim, text_dim // 4),
+                nn.ReLU(inplace=True),
+                nn.Linear(text_dim // 4, text_dim)
+            )
+            nn.init.constant_(self.text_adapter[-1].weight, 0.0)
+            nn.init.constant_(self.text_adapter[-1].bias, 0.0)
+
         self.clip_model = clip_model.float()
         self.clip_preprocess = clip_preprocess
+        self.gradient_checkpointing = gradient_checkpointing
         
         transformer = Aggregator(
             text_guidance_dim=text_guidance_dim,
@@ -167,6 +183,7 @@ class SEDPredictor(nn.Module):
         ret["kernel_size"] = cfg.MODEL.SEM_SEG_HEAD.KERNEL_SIZE
         ret["fast_inference"] = cfg.TEST.FAST_INFERENCE
         ret["topK"] = cfg.TEST.TOPK
+        ret["learnable_prompts"] = cfg.MODEL.PROMPT.LEARNABLE
 
         return ret
 
@@ -174,8 +191,13 @@ class SEDPredictor(nn.Module):
         logit_scale = self.clip_model.logit_scale
         vis = [vis_guidance[k] for k in vis_guidance.keys()][::-1]
         text = self.text_features if self.training else self.text_features_test
+        if getattr(self, "learnable_prompts", False) and self.training:
+            text = text + self.text_adapter(text)
         text = text.repeat(x.shape[0], 1, 1, 1)
-        out = self.transformer(x, text, vis, logit_scale)
+        if self.gradient_checkpointing and self.training:
+            out = grad_checkpoint(self.transformer, x, text, vis, logit_scale, use_reentrant=False)
+        else:
+            out = self.transformer(x, text, vis, logit_scale)
         return out
 
     @torch.no_grad()

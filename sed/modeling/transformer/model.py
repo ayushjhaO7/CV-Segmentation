@@ -629,12 +629,16 @@ class Aggregator(nn.Module):
         text_feats = repeat(text_feats, "B T C -> B C T H W", H=img_feats.shape[-2], W=img_feats.shape[-1])
         return torch.cat((img_feats, text_feats), dim=1) # B 2C T H W
 
-    def correlation(self, img_feats, text_feats, logit_scale):
+    @staticmethod
+    def _compute_correlation(img_feats, text_feats):
+        """Core correlation computation, separated for torch.compile compatibility."""
         img_feats = F.normalize(img_feats, dim=1) # B C H W
         text_feats = F.normalize(text_feats, dim=-1) # B T P C
-        corr = torch.einsum('bchw, btpc -> bpthw', img_feats, text_feats)
+        return torch.einsum('bchw, btpc -> bpthw', img_feats, text_feats)
+
+    def correlation(self, img_feats, text_feats, logit_scale):
+        corr = self._compute_correlation(img_feats, text_feats)
         logit_scale = torch.clamp(logit_scale.exp(), max=100)
-        # corr = logit_scale * corr
         return corr
 
     def corr_embed(self, x):
